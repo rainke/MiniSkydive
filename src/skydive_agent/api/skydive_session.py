@@ -684,7 +684,10 @@ class SkydiveAppSession:
                     ws_log_dir=self.runtime.history.session_dir,
                 )
             else:
-                self._realtime = RealtimeSessionBridge(**bridge_kwargs)
+                self._realtime = RealtimeSessionBridge(
+                    **bridge_kwargs,
+                    ws_log_dir=self.runtime.history.session_dir,
+                )
         return self._realtime
 
     def _resolved_target(self) -> str:

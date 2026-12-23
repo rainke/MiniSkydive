@@ -6,7 +6,10 @@ Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VL
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
   - `qwen_realtime`: Qwen-Omni-Realtime WebSocket (`session.update` with 16kHz `pcm` input,
     `input_audio_buffer.append` 16kHz PCM16, `input_image_buffer.append` raw base64 JPEG,
-    text-only `conversation.item.create` turns and `response.create`)
+    text-only `conversation.item.create` turns and `response.create`). WebSocket traffic is
+    traced under `runs/<session>/`: `qwen_ws.jsonl` records every JSON event in both directions
+    (plus binary frame metadata), and raw binary frames are appended to `qwen_ws_uplink.pcm` /
+    `qwen_ws_downlink.pcm`.
   - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
     `clientContent` multi-step GUI continuation, `contextWindowCompression` + `sessionResumption` for 7x24 uptime)
   - Normalizes model coordinates on a `0..1000` grid (`X` horizontal, `Y` vertical) so server-side image
@@ -22,12 +25,14 @@ import inspect
 import json
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .ws_trace import WsTraceLogger
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
@@ -264,6 +269,7 @@ class RealtimeSessionBridge:
         on_task_open: Callable[[str], Awaitable[None]],
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
+        ws_log_dir: str | Path | None = None,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -276,6 +282,8 @@ class RealtimeSessionBridge:
         self._open_task = on_task_open
         self._close_task = on_task_close
         self._pcm24_to_16k = pcm24_to_16k
+        self._ws_log_dir = ws_log_dir
+        self._ws_log: WsTraceLogger | None = None
 
         self.provider: str | None = None
         self._ws: Any = None
@@ -372,18 +380,42 @@ class RealtimeSessionBridge:
 
     async def aclose(self) -> None:
         self._closed = True
-        await self._teardown_socket()
+        try:
+            await self._teardown_socket()
+        finally:
+            if self._ws_log is not None:
+                self._ws_log.close()
+
+    def _ensure_ws_log(self, provider: str) -> WsTraceLogger | None:
+        if provider != "qwen_realtime" or self._ws_log_dir is None:
+            return None
+        if self._ws_log is None:
+            self._ws_log = WsTraceLogger(
+                self._ws_log_dir,
+                prefix="qwen_ws",
+                label="qwen_realtime",
+            )
+        return self._ws_log
 
     async def _ws_send(self, obj: dict[str, Any]) -> bool:
         ws = self._ws
         if ws is None:
             return False
         raw = json.dumps(obj, ensure_ascii=False)
+        ws_log = self._ws_log if self.provider == "qwen_realtime" else None
         async with self._send_lock:
+            if ws_log is not None:
+                ws_log.log_outgoing_json(obj, raw)
             try:
                 await ws.send(raw)
                 return True
-            except Exception:
+            except Exception as exc:
+                if ws_log is not None:
+                    ws_log.log_send_error(
+                        "out",
+                        exc,
+                        action=str(obj.get("type") or obj.get("action") or ""),
+                    )
                 return False
 
     def _reset_turn_state(self, *, reset_steps: bool = False) -> None:
@@ -733,6 +765,10 @@ class RealtimeSessionBridge:
                 ws_kwargs["extra_headers"] = headers
             if "proxy" in conn_params:
                 ws_kwargs["proxy"] = resolve_ws_proxy(ws_url)
+            ws_log = self._ensure_ws_log(provider)
+            if ws_log is not None:
+                ws_log.open_connection(ws_url)
+            close_reason = "closed"
             try:
                 async with websockets.connect(ws_url, **ws_kwargs) as ws:
                     self._ws = ws
@@ -807,9 +843,12 @@ class RealtimeSessionBridge:
                             setup_obj["sessionResumption"] = {}
                         await self._ws_send({"setup": setup_obj})
                         await self._consume_gemini_live(ws)
+                close_reason = "closed" if self._closed else "disconnected"
             except asyncio.CancelledError:
+                close_reason = "cancelled"
                 raise
             except Exception as exc:
+                close_reason = f"error: {exc}"
                 print(f"[REALTIME:{provider}] Connection error: {exc}", flush=True)
                 self._ws = None
                 self._ready.set()  # unblock waiters cleanly on fatal auth/connect failure
@@ -817,6 +856,8 @@ class RealtimeSessionBridge:
                     break
                 await asyncio.sleep(1.5)
             finally:
+                if ws_log is not None:
+                    ws_log.close_connection(close_reason)
                 self._ws = None
 
     async def _mark_qwen_ready_after_grace(self, ws: Any, grace_s: float = 1.5) -> None:
@@ -827,6 +868,8 @@ class RealtimeSessionBridge:
 
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
+            if self.provider == "qwen_realtime" and self._ws_log is not None:
+                self._ws_log.log_incoming(raw)
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8", errors="replace")
             ev = json.loads(raw)

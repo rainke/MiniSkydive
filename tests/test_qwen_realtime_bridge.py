@@ -7,6 +7,7 @@ import io
 import json
 import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -495,6 +496,123 @@ def test_qwen_realtime_handshake_error_unblocks_without_image_downgrade():
             assert not any(m.get("type") == "conversation.item.create" for m in received)
         finally:
             await bridge.aclose()
+
+    async def run_all() -> None:
+        async with websockets.serve(handler, "127.0.0.1", port):
+            await scenario()
+
+    asyncio.run(run_all())
+
+
+# ---------------------------------------------------------------------------
+# 5. WebSocket trace written into runs/<session>/ (mirrors moss_live)
+# ---------------------------------------------------------------------------
+def test_qwen_realtime_ws_trace_written_to_runs(tmp_path: Path):
+    port = _free_port()
+    received: list[dict[str, Any]] = []
+    binary_marker = b'{"type": "trace.binary"}'
+
+    async def handler(ws: Any) -> None:
+        await ws.send(json.dumps({"type": "session.created", "session": {"id": "sess-qwen-trace"}}))
+        async for raw in ws:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            ev = json.loads(raw)
+            received.append(ev)
+            etype = ev.get("type")
+            if etype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": ev.get("session")}))
+                await ws.send(binary_marker)
+            elif etype == "response.create":
+                await ws.send(json.dumps({"type": "response.text.delta", "delta": 'say "trace ok"\n'}))
+                await ws.send(json.dumps({"type": "response.done"}))
+
+    async def scenario() -> None:
+        cfg = LLMConfig(
+            dialect="qwen_realtime",
+            base_url=f"ws://127.0.0.1:{port}/api-ws/v1/realtime",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-qwen-trace-secret",
+        )
+        frame = ScreenFrame(jpeg_bytes=_make_jpeg(320, 200), width=320, height=200, seq=1)
+
+        async def emit(_event_type: str, **_data: Any) -> None:
+            return None
+
+        async def noop(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def execute_action(cmd: ActionCommand, _frame: ScreenFrame | None) -> ActionResult:
+            return ActionResult(command=cmd, ok=True)
+
+        async def capture_fresh(_seq: int) -> ScreenFrame | None:
+            return None
+
+        bridge = RealtimeSessionBridge(
+            cfg_getter=lambda: cfg,
+            coord_space_getter=lambda: "norm1000",
+            max_steps_getter=lambda: 2,
+            latest_frame_getter=lambda: frame,
+            fresh_frame_capturer=capture_fresh,
+            action_executor=execute_action,
+            event_emitter=emit,
+            label_setter=noop,
+            on_task_open=noop,
+            on_task_close=noop,
+            pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
+            ws_log_dir=tmp_path,
+        )
+        try:
+            assert await bridge.ensure_connected() is True
+
+            pcm24k = np.zeros(2400, dtype=np.int16).tobytes()
+            await bridge.push_audio_24k(pcm24k)
+            await bridge.push_frame(frame, 0.5)
+            await _wait_until(
+                lambda: any(m.get("type") == "input_image_buffer.append" for m in received)
+            )
+
+            assert await bridge.submit_text("Check trace") is True
+            trace_path = tmp_path / "qwen_ws.jsonl"
+            await _wait_until(
+                lambda: trace_path.exists() and "response.done" in trace_path.read_text(encoding="utf-8")
+            )
+            await bridge.cancel_current("test_done")
+        finally:
+            await bridge.aclose()
+
+        trace_text = trace_path.read_text(encoding="utf-8")
+        assert "sk-qwen-trace-secret" not in trace_text
+        records = [json.loads(line) for line in trace_text.splitlines() if line.strip()]
+
+        out_json = [r for r in records if r.get("dir") == "out" and r.get("kind") == "json"]
+        in_json = [r for r in records if r.get("dir") == "in" and r.get("kind") == "json"]
+        out_actions = [r.get("action") for r in out_json]
+        in_actions = [r.get("action") for r in in_json]
+        assert out_actions[0] == "session.update"
+        assert "input_audio_buffer.append" in out_actions
+        assert "input_image_buffer.append" in out_actions
+        assert "conversation.item.create" in out_actions
+        assert "response.create" in out_actions
+        assert "response.cancel" in out_actions
+        assert "input_audio_buffer.clear" in out_actions
+        assert "session.created" in in_actions
+        assert "session.updated" in in_actions
+        assert "response.text.delta" in in_actions
+        assert "response.done" in in_actions
+        assert any(r.get("dir") == "sys" and r.get("kind") == "open" for r in records)
+        assert any(r.get("dir") == "sys" and r.get("kind") == "close" for r in records)
+
+        session_update = next(r for r in out_json if r.get("action") == "session.update")
+        assert session_update["payload"]["type"] == "session.update"
+        assert session_update["payload"]["session"]["input_audio_format"] == "pcm"
+        assert session_update["bytes"] > 0
+
+        in_bin = [r for r in records if r.get("dir") == "in" and r.get("kind") == "binary"]
+        assert in_bin and in_bin[0]["bytes"] == len(binary_marker)
+        assert in_bin[0]["stream"] == "qwen_ws_downlink.pcm"
+        assert in_bin[0]["offset"] == 0
+        assert (tmp_path / "qwen_ws_downlink.pcm").read_bytes() == binary_marker
 
     async def run_all() -> None:
         async with websockets.serve(handler, "127.0.0.1", port):

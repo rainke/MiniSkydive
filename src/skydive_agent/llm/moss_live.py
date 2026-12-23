@@ -24,21 +24,21 @@ import collections
 import inspect
 import json
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, BinaryIO, Callable, TextIO
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlparse, urlunparse
 
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
-from ..types import ActionCommand, ActionResult, ScreenFrame, format_ts
+from ..types import ActionCommand, ActionResult, ScreenFrame
 from .realtime_bridge import (
     _convert_norm1000_cmd_to_session_space,
     build_realtime_system_prompt,
     resolve_realtime_provider,
     resolve_ws_proxy,
 )
+from .ws_trace import WsTraceLogger
 
 _DEFAULT_MOSS_MODEL = "moss-live-1.1"
 _DEFAULT_MOSS_URL = "wss://api.mosi.cn/v1/realtime"
@@ -174,154 +174,6 @@ def build_moss_realtime_endpoint(cfg: LLMConfig) -> tuple[str, dict[str, str]]:
     return final_url, headers
 
 
-class _MossWsLogger:
-    """Append-only trace of MOSS WebSocket traffic under `runs/<session>/`.
-
-    JSON frames are stored verbatim in `moss_ws.jsonl`. Binary audio frames are appended to
-    `moss_ws_uplink.pcm` (client -> server) and `moss_ws_downlink.pcm` (server -> client),
-    with each JSONL binary record carrying the sidecar file name and byte offset.
-    """
-
-    def __init__(self, log_dir: str | Path | None) -> None:
-        self._dir: Path | None = None
-        self._text: TextIO | None = None
-        self._bin_files: dict[str, BinaryIO] = {}
-        self._bin_offsets: dict[str, int] = {}
-        self._conn: int = 0
-        self._trace_id = uuid.uuid4().hex[:8]
-        if log_dir is None:
-            return
-        try:
-            root = Path(log_dir).expanduser()
-            root.mkdir(parents=True, exist_ok=True)
-            self._text = (root / "moss_ws.jsonl").open("a", encoding="utf-8")
-            self._dir = root
-        except OSError as exc:
-            print(f"[REALTIME:moss_live] ws trace disabled: {exc}", flush=True)
-            self._dir = None
-            self._text = None
-
-    def _write(self, direction: str, kind: str, **fields: Any) -> None:
-        fh = self._text
-        if fh is None:
-            return
-        now = time.time()
-        rec: dict[str, Any] = {
-            "ts": round(now, 3),
-            "ts_str": format_ts(now),
-            "trace": self._trace_id,
-            "conn": self._conn,
-            "dir": direction,
-            "kind": kind,
-            **fields,
-        }
-        try:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            fh.flush()
-        except Exception as exc:
-            print(f"[REALTIME:moss_live] ws trace write failed: {exc}", flush=True)
-            try:
-                fh.close()
-            except Exception:
-                pass
-            self._text = None
-
-    def open_connection(self, url: str) -> None:
-        if self._text is None:
-            return
-        self._conn += 1
-        self._write("sys", "open", url=url)
-
-    def close_connection(self, reason: str = "") -> None:
-        self._write("sys", "close", reason=reason)
-
-    def log_outgoing_json(self, obj: dict[str, Any], raw: str) -> None:
-        if self._text is None:
-            return
-        self._write(
-            "out",
-            "json",
-            action=str(obj.get("action") or ""),
-            bytes=len(raw.encode("utf-8")),
-            payload=obj,
-        )
-
-    def log_incoming(self, raw: Any) -> None:
-        if self._text is None:
-            return
-        if isinstance(raw, (bytes, bytearray, memoryview)):
-            self.log_binary("in", bytes(raw))
-            return
-        if isinstance(raw, str):
-            text = raw
-        elif isinstance(raw, (bytes, bytearray)):
-            text = bytes(raw).decode("utf-8", errors="replace")
-        else:
-            text = str(raw)
-        try:
-            ev = json.loads(text)
-        except Exception:
-            self._write("in", "text", raw=str(text))
-            return
-        if isinstance(ev, dict):
-            self._write(
-                "in",
-                "json",
-                action=str(ev.get("action") or ""),
-                bytes=len(str(text).encode("utf-8")),
-                payload=ev,
-            )
-        else:
-            self._write("in", "text", raw=str(text))
-
-    def log_binary(self, direction: str, data: bytes) -> None:
-        root = self._dir
-        if self._text is None or root is None:
-            return
-        stream = "moss_ws_uplink.pcm" if direction == "out" else "moss_ws_downlink.pcm"
-        offset = self._bin_offsets.get(stream)
-        try:
-            if offset is None:
-                path = root / stream
-                offset = path.stat().st_size if path.exists() else 0
-                self._bin_files[stream] = path.open("ab", buffering=0)
-            fh = self._bin_files[stream]
-            written = fh.write(data)
-            if written != len(data):
-                raise OSError(f"short write {written}/{len(data)}")
-            self._bin_offsets[stream] = offset + len(data)
-        except OSError as exc:
-            stale = self._bin_files.pop(stream, None)
-            if stale is not None:
-                try:
-                    stale.close()
-                except Exception:
-                    pass
-            self._bin_offsets.pop(stream, None)
-            self._write(direction, "binary", bytes=len(data), error=str(exc))
-            return
-        self._write(direction, "binary", bytes=len(data), stream=stream, offset=offset)
-
-    def log_send_error(self, direction: str, error: Exception | str, **fields: Any) -> None:
-        self._write(direction, "send_error", error=str(error), **fields)
-
-    def close(self) -> None:
-        fh = self._text
-        self._text = None
-        if fh is not None:
-            try:
-                fh.close()
-            except Exception:
-                pass
-        for bfh in self._bin_files.values():
-            try:
-                bfh.close()
-            except Exception:
-                pass
-        self._bin_files.clear()
-        self._bin_offsets.clear()
-
-
 class _MossHandshakeError(RuntimeError):
     pass
 
@@ -379,7 +231,7 @@ class MossLiveBridge:
         self._open_task = on_task_open
         self._close_task = on_task_close
         self._pcm24_to_16k = pcm24_to_16k
-        self._ws_log = _MossWsLogger(ws_log_dir)
+        self._ws_log = WsTraceLogger(ws_log_dir, prefix="moss_ws", label="moss_live")
 
         self.provider: str = "moss_live"
         self._ws: Any = None
