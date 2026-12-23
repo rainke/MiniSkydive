@@ -8,9 +8,16 @@ CONFIG="${SKYDIVE_CONFIG:-release}"
 ARCH="${SKYDIVE_ARCH:-$(uname -m)}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+  # Reuse a stable local signing identity so macOS TCC keeps permissions across rebuilds.
+  # Ad-hoc signatures hash the binary, so every rebuild looks like a brand-new app.
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if printf '%s\n' "$IDENTITIES" | grep -q '"Skydive-Agent Dev"'; then
     SIGN_ID="Skydive-Agent Dev"
+  else
+    SIGN_ID="$(printf '%s\n' "$IDENTITIES" | awk -F'"' '/"Apple Development: /{print $2; exit}')"
+    if [ -z "$SIGN_ID" ]; then
+      SIGN_ID="$(printf '%s\n' "$IDENTITIES" | awk -F'"' '/"Developer ID Application: /{print $2; exit}')"
+    fi
   fi
 fi
 OUT="${SKYDIVE_BUNDLE_OUT:-build}"
@@ -83,8 +90,10 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  echo "==> Codesigning with stable identity: $SIGN_ID"
+  codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
 else
+  echo "==> WARNING: no stable signing identity found; falling back to ad-hoc signing (macOS will re-prompt for permissions after each rebuild)"
   codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
