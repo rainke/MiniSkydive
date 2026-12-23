@@ -679,7 +679,10 @@ class SkydiveAppSession:
             if resolve_realtime_provider(self.runtime.cfg.llm) == "moss_live":
                 from ..llm.moss_live import MossLiveBridge
 
-                self._realtime = MossLiveBridge(**bridge_kwargs)
+                self._realtime = MossLiveBridge(
+                    **bridge_kwargs,
+                    ws_log_dir=self.runtime.history.session_dir,
+                )
             else:
                 self._realtime = RealtimeSessionBridge(**bridge_kwargs)
         return self._realtime
@@ -1210,6 +1213,12 @@ class SkydiveAppSession:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
+            if not getattr(self, "_audio_packet_seen", False):
+                self._audio_packet_seen = True
+                print(
+                    f"[AUDIO] first mic packet from client: {len(payload)}B live_on={self.live_on} realtime={self._realtime_active()}",
+                    flush=True,
+                )
             if self.live_on:
                 if self._realtime_active():
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
@@ -1355,6 +1364,8 @@ class SkydiveAppSession:
             self.runtime.vad.reset()
             realtime_provider = resolve_realtime_provider(self.runtime.cfg.llm)
             if realtime_provider is not None:
+                print(f"[REALTIME:{realtime_provider}] live.start received from client", flush=True)
+            if realtime_provider is not None:
                 # Realtime models handle VAD + ASR server-side; do not load local ASR weights.
                 provider_label = f"realtime:{realtime_provider}"
             else:
@@ -1373,6 +1384,8 @@ class SkydiveAppSession:
 
         if etype == "live.stop":
             self.live_on = False
+            if resolve_realtime_provider(self.runtime.cfg.llm) is not None:
+                print("[REALTIME] live.stop received from client", flush=True)
             self._discard_pending_speech()
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason="live_stop")
