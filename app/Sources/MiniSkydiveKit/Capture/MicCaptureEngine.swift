@@ -230,9 +230,15 @@ public final class MicCaptureEngine {
             }
         }
 
-        let hwFormat = inputNode.outputFormat(forBus: 0)
+        // The tap format must equal the input hardware format. `outputFormat(forBus:)`
+        // reports the VoiceProcessingIO output (often 48 kHz) while Bluetooth microphones
+        // can run at 24 kHz, which raises a mismatch/initialization error.
+        var hwFormat = inputNode.inputFormat(forBus: 0)
+        if hwFormat.sampleRate <= 0 || hwFormat.channelCount <= 0 {
+            hwFormat = inputNode.outputFormat(forBus: 0)
+        }
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            NSLog("MiniSkydive: Input node output format invalid after setup (%.0f Hz, %d ch); skipping tap",
+            NSLog("MiniSkydive: Input node hardware format invalid after setup (%.0f Hz, %d ch); skipping tap",
                   hwFormat.sampleRate, hwFormat.channelCount)
             isRunning = false
             return false
