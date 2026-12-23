@@ -1,0 +1,503 @@
+"""Offline tests for the Qwen Omni Realtime (`qwen_realtime`) provider."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import socket
+import time
+from typing import Any
+
+import numpy as np
+import websockets
+from PIL import Image
+
+from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.config import LLMConfig
+from skydive_agent.llm.qwen_realtime import encode_qwen_image_b64
+from skydive_agent.llm.realtime_bridge import (
+    RealtimeSessionBridge,
+    build_realtime_endpoint,
+    build_realtime_system_prompt,
+    resolve_realtime_provider,
+)
+from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_jpeg(w: int = 800, h: int = 500, color: tuple[int, int, int] = (24, 36, 52)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG", quality=60)
+    return buf.getvalue()
+
+
+async def _wait_until(predicate: Any, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met before timeout")
+
+
+# ---------------------------------------------------------------------------
+# 1. Provider detection + endpoint builder
+# ---------------------------------------------------------------------------
+def test_qwen_provider_detection_and_endpoint_builder():
+    assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="qwen3.5-omni-flash-realtime")) == "qwen_realtime"
+    assert (
+        resolve_realtime_provider(LLMConfig(dialect="deepseek", model="qwen3-omni-flash-realtime-2025-09-15"))
+        == "qwen_realtime"
+    )
+    assert resolve_realtime_provider(LLMConfig(dialect="qwen_realtime", model="your-vision-model")) == "qwen_realtime"
+
+    # OpenAI / Gemini / HTTP VLM detection stays unchanged.
+    assert (
+        resolve_realtime_provider(LLMConfig(dialect="openai_realtime", model="gpt-4o-realtime-preview"))
+        == "openai_realtime"
+    )
+    assert resolve_realtime_provider(LLMConfig(dialect="gemini_live", model="gemini-2.0-flash-exp")) == "gemini_live"
+    assert resolve_realtime_provider(LLMConfig(dialect="deepseek", model="deepseek-v4")) is None
+
+    # Empty/stale default URL + placeholder model -> DashScope default host & default model.
+    default_url, default_hdr = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url="http://127.0.0.1:8000/v1",
+            model="your-vision-model",
+            api_key_value="sk-qwen-123",
+        ),
+        "qwen_realtime",
+    )
+    assert default_url == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime"
+    assert default_hdr == {"Authorization": "Bearer sk-qwen-123"}
+    assert "OpenAI-Beta" not in default_hdr
+    assert "sk-qwen-123" not in default_url
+
+    # DashScope HTTP origin and compatible-mode URL -> default WS endpoint.
+    for base_url in (
+        "https://dashscope.aliyuncs.com",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    ):
+        url, hdr = build_realtime_endpoint(
+            LLMConfig(
+                dialect="qwen_realtime",
+                base_url=base_url,
+                model="qwen3.5-omni-flash-realtime",
+                api_key_value="sk-dash",
+            ),
+            "qwen_realtime",
+        )
+        assert url == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime"
+        assert hdr == {"Authorization": "Bearer sk-dash"}
+        assert "OpenAI-Beta" not in hdr
+
+    # International host is preserved.
+    intl_url, intl_hdr = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            model="qwen3-omni-flash-realtime-2025-09-15",
+            api_key_value="sk-intl",
+        ),
+        "qwen_realtime",
+    )
+    assert intl_url == (
+        "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3-omni-flash-realtime-2025-09-15"
+    )
+    assert intl_hdr == {"Authorization": "Bearer sk-intl"}
+
+    # Workspace ws(s) URL with explicit path is preserved verbatim (plus ?model=).
+    ws_base = "wss://ws-abc123.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
+    ws_url, ws_hdr = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url=ws_base,
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-ws",
+        ),
+        "qwen_realtime",
+    )
+    assert ws_url == f"{ws_base}?model=qwen3.5-omni-flash-realtime"
+    assert ws_hdr == {"Authorization": "Bearer sk-ws"}
+    assert "OpenAI-Beta" not in ws_hdr
+
+    # Workspace ws(s) URL without path gets `/api-ws/v1/realtime` appended.
+    ws_root_url, _ = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url="wss://ws-abc123.cn-beijing.maas.aliyuncs.com",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-ws",
+        ),
+        "qwen_realtime",
+    )
+    assert ws_root_url == f"{ws_base}?model=qwen3.5-omni-flash-realtime"
+
+    # https arriving with a realtime path converts scheme to wss and keeps the path.
+    converted_url, _ = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url="https://ws-abc123.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-ws",
+        ),
+        "qwen_realtime",
+    )
+    assert converted_url == f"{ws_base}?model=qwen3.5-omni-flash-realtime"
+
+    # Existing query params are preserved; model is added only when absent, and never auth in query.
+    query_url, _ = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url=f"{ws_base}?foo=bar",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-secret",
+        ),
+        "qwen_realtime",
+    )
+    assert query_url == f"{ws_base}?foo=bar&model=qwen3.5-omni-flash-realtime"
+    assert "sk-secret" not in query_url
+    kept_model_url, _ = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url=f"{ws_base}?model=custom-model",
+            model="ignored-model",
+            api_key_value="sk-secret",
+        ),
+        "qwen_realtime",
+    )
+    assert kept_model_url == f"{ws_base}?model=custom-model"
+
+    # No token -> no Authorization header (and no OpenAI-Beta).
+    _, empty_hdr = build_realtime_endpoint(
+        LLMConfig(
+            dialect="qwen_realtime",
+            base_url="",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="",
+            api_key_cleared=True,
+        ),
+        "qwen_realtime",
+    )
+    assert empty_hdr == {}
+
+
+# ---------------------------------------------------------------------------
+# 2. Image encoder caps base64 payload and downscales large screenshots
+# ---------------------------------------------------------------------------
+def test_qwen_image_encoder_downscales_and_caps_base64():
+    rng = np.random.default_rng(7)
+    noisy = rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(noisy).save(buf, format="JPEG", quality=95)
+    big_jpeg = buf.getvalue()
+
+    b64 = encode_qwen_image_b64(big_jpeg)
+    assert b64 is not None
+    assert not b64.startswith("data:")
+    assert len(b64) <= 262144
+
+    decoded = base64.b64decode(b64)
+    assert decoded[:2] == b"\xff\xd8"
+    with Image.open(io.BytesIO(decoded)) as img:
+        assert max(img.size) <= 1080
+
+    assert encode_qwen_image_b64(b"not-a-jpeg") is None
+    assert encode_qwen_image_b64(b"") is None
+
+
+# ---------------------------------------------------------------------------
+# 3. Bridge end-to-end against a local mock Qwen Realtime WebSocket server
+# ---------------------------------------------------------------------------
+def test_qwen_realtime_bridge_handshake_audio_image_text_and_continuation():
+    port = _free_port()
+    received: list[dict[str, Any]] = []
+    audio_announced = {"done": False}
+    response_turn = {"n": 0}
+
+    async def handler(ws: Any) -> None:
+        await ws.send(json.dumps({"type": "session.created", "session": {"id": "sess-qwen-mock"}}))
+        async for raw in ws:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            ev = json.loads(raw)
+            received.append(ev)
+            etype = ev.get("type")
+            if etype == "session.update":
+                await ws.send(json.dumps({"type": "session.updated", "session": ev.get("session")}))
+            elif etype == "input_audio_buffer.append":
+                if not audio_announced["done"]:
+                    audio_announced["done"] = True
+                    await ws.send(json.dumps({"type": "input_audio_buffer.speech_started"}))
+                    await ws.send(json.dumps({"type": "input_audio_buffer.speech_stopped"}))
+            elif etype == "response.create":
+                response_turn["n"] += 1
+                if response_turn["n"] == 1:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.text.delta",
+                                "delta": 'say "你好 Qwen"\nclick 500 500 left\n',
+                            }
+                        )
+                    )
+                    await ws.send(json.dumps({"type": "response.done"}))
+                else:
+                    await ws.send(json.dumps({"type": "response.text.delta", "delta": 'done "clicked"\n'}))
+                    await ws.send(json.dumps({"type": "response.done"}))
+
+    async def scenario() -> None:
+        cfg = LLMConfig(
+            dialect="qwen_realtime",
+            base_url=f"ws://127.0.0.1:{port}/api-ws/v1/realtime",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-qwen-local",
+        )
+        events: list[tuple[str, dict[str, Any]]] = []
+        actions: list[ActionCommand] = []
+        task_history: list[tuple[Any, ...]] = []
+        labels: list[tuple[str, str | None]] = []
+        latest: dict[str, Any] = {
+            "frame": ScreenFrame(jpeg_bytes=_make_jpeg(1600, 1000), width=1600, height=1000, seq=1)
+        }
+
+        async def emit(event_type: str, **data: Any) -> None:
+            events.append((event_type, data))
+
+        async def set_label(text: str, detail: str | None = None) -> None:
+            labels.append((text, detail))
+
+        async def open_task(title: str) -> None:
+            task_history.append(("open", title))
+
+        async def close_task(outcome: str, reason: str) -> None:
+            task_history.append(("close", outcome, reason))
+
+        async def execute_action(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+            actions.append(cmd)
+            return ActionResult(command=cmd, ok=True)
+
+        async def capture_fresh(seq: int) -> ScreenFrame | None:
+            frame = ScreenFrame(jpeg_bytes=_make_jpeg(480, 320, (70, 90, 120)), width=480, height=320, seq=seq)
+            latest["frame"] = frame
+            return frame
+
+        bridge = RealtimeSessionBridge(
+            cfg_getter=lambda: cfg,
+            coord_space_getter=lambda: "norm1000",
+            max_steps_getter=lambda: 3,
+            latest_frame_getter=lambda: latest["frame"],
+            fresh_frame_capturer=capture_fresh,
+            action_executor=execute_action,
+            event_emitter=emit,
+            label_setter=set_label,
+            on_task_open=open_task,
+            on_task_close=close_task,
+            pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
+        )
+        try:
+            assert await bridge.ensure_connected() is True
+
+            session_updates = [m for m in received if m.get("type") == "session.update"]
+            assert len(session_updates) == 1
+            session = session_updates[0]["session"]
+            assert session["modalities"] == ["text"]
+            assert session["instructions"] == build_realtime_system_prompt()
+            assert session["temperature"] == 0.2
+            assert session["input_audio_format"] == "pcm"
+            assert session["input_audio_transcription"] == {"model": "qwen3-asr-flash-realtime"}
+            assert session["turn_detection"] == {
+                "type": "server_vad",
+                "threshold": 0.55,
+                "prefix_padding_ms": 250,
+                "silence_duration_ms": 450,
+            }
+            assert "gpt-4o-mini-transcribe" not in json.dumps(session_updates[0])
+
+            # A frame before any audio is kept pending and NOT sent yet.
+            await bridge.push_frame(latest["frame"], 0.5)
+            await asyncio.sleep(0.05)
+            assert not any(m.get("type") == "input_image_buffer.append" for m in received)
+
+            # First 24 kHz audio chunk -> resampled 16 kHz append, then pending image flushes.
+            pcm24k = np.zeros(2400, dtype=np.int16).tobytes()
+            await bridge.push_audio_24k(pcm24k)
+            await _wait_until(lambda: any(m.get("type") == "input_image_buffer.append" for m in received))
+            await _wait_until(lambda: any(e[0] == "live.activity" for e in events))
+
+            audio_msgs = [m for m in received if m.get("type") == "input_audio_buffer.append"]
+            image_msgs = [m for m in received if m.get("type") == "input_image_buffer.append"]
+            assert len(audio_msgs) >= 1 and len(image_msgs) == 1
+
+            raw16k = base64.b64decode(audio_msgs[0]["audio"])
+            assert len(raw16k) % 2 == 0
+            assert len(raw16k) < len(pcm24k)
+            # 2400 samples @ 24 kHz -> 1600 samples @ 16 kHz = 3200 bytes.
+            assert abs(len(raw16k) - 3200) <= 4
+
+            audio_idx = next(i for i, m in enumerate(received) if m.get("type") == "input_audio_buffer.append")
+            image_idx = next(i for i, m in enumerate(received) if m.get("type") == "input_image_buffer.append")
+            assert image_idx > audio_idx
+
+            img_b64 = image_msgs[0]["image"]
+            assert not img_b64.startswith("data:")
+            assert len(img_b64) <= 262144
+            assert base64.b64decode(img_b64)[:2] == b"\xff\xd8"
+
+            # Qwen send rate limiting: ~0.9s minimum interval, 3s heartbeat on stable screens.
+            bridge._last_qwen_image_sent_at = time.monotonic() - 1.0
+            await bridge.push_frame(latest["frame"], 0.0)
+            await asyncio.sleep(0.05)
+            assert len([m for m in received if m.get("type") == "input_image_buffer.append"]) == 1
+
+            bridge._last_qwen_image_sent_at = time.monotonic() - 1.0
+            await bridge.push_frame(latest["frame"], 0.5)
+            await _wait_until(
+                lambda: len([m for m in received if m.get("type") == "input_image_buffer.append"]) == 2
+            )
+
+            bridge._last_qwen_image_sent_at = time.monotonic() - 0.1
+            await bridge.push_frame(latest["frame"], 0.5)
+            await asyncio.sleep(0.05)
+            assert len([m for m in received if m.get("type") == "input_image_buffer.append"]) == 2
+
+            bridge._last_qwen_image_sent_at = time.monotonic() - 3.1
+            await bridge.push_frame(latest["frame"], 0.0)
+            await _wait_until(
+                lambda: len([m for m in received if m.get("type") == "input_image_buffer.append"]) == 3
+            )
+
+            # Text task -> input_text item (no image) + response.create -> 2-step GUI continuation.
+            assert await bridge.submit_text("Click the button") is True
+            await _wait_until(
+                lambda: any(len(t) >= 2 and t[0] == "close" and t[1] == "completed" for t in task_history),
+                timeout=5.0,
+            )
+            await _wait_until(lambda: any(lbl[0] == "Listening" for lbl in labels), timeout=2.0)
+
+            assert [cmd.verb for cmd in actions] == ["say", "click", "done"]
+            assert actions[0].args.get("text") == "你好 Qwen"
+            assert float(actions[1].args.get("x")) == 500.0
+            assert float(actions[1].args.get("y")) == 500.0
+            assert ("open", "Click the button") in task_history
+            assert ("close", "completed", "completed") in task_history
+
+            item_msgs = [m for m in received if m.get("type") == "conversation.item.create"]
+            assert len(item_msgs) == 2
+            for item_msg in item_msgs:
+                assert item_msg["item"]["type"] == "message"
+                assert item_msg["item"]["role"] == "user"
+                assert [part["type"] for part in item_msg["item"]["content"]] == ["input_text"]
+            assert "Click the button" in item_msgs[0]["item"]["content"][0]["text"]
+            assert "[Step 1/" in item_msgs[1]["item"]["content"][0]["text"]
+
+            response_creates = [m for m in received if m.get("type") == "response.create"]
+            assert len(response_creates) == 2
+            assert all(m.get("response", {}).get("modalities") == ["text"] for m in response_creates)
+
+            # Never emit OpenAI `input_image` content items for Qwen.
+            for msg in received:
+                item = msg.get("item")
+                if isinstance(item, dict):
+                    for part in item.get("content") or []:
+                        assert part.get("type") != "input_image"
+            assert not any(m.get("type") == "input_image" for m in received)
+
+            # Qwen cancel/barge-in sends both response.cancel and input_audio_buffer.clear.
+            assert any(m.get("type") == "response.cancel" for m in received)
+            assert any(m.get("type") == "input_audio_buffer.clear" for m in received)
+        finally:
+            await bridge.aclose()
+
+    async def run_all() -> None:
+        async with websockets.serve(handler, "127.0.0.1", port):
+            await scenario()
+
+    asyncio.run(run_all())
+
+
+# ---------------------------------------------------------------------------
+# 4. Handshake failure (session.update -> error) emits error & unblocks waiters
+# ---------------------------------------------------------------------------
+def test_qwen_realtime_handshake_error_unblocks_without_image_downgrade():
+    port = _free_port()
+    received: list[dict[str, Any]] = []
+
+    async def handler(ws: Any) -> None:
+        await ws.send(json.dumps({"type": "session.created", "session": {"id": "sess-qwen-err"}}))
+        async for raw in ws:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            ev = json.loads(raw)
+            received.append(ev)
+            if ev.get("type") == "session.update":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"message": "input_image is not a valid session field"},
+                        }
+                    )
+                )
+
+    async def scenario() -> None:
+        cfg = LLMConfig(
+            dialect="qwen_realtime",
+            base_url=f"ws://127.0.0.1:{port}/api-ws/v1/realtime",
+            model="qwen3.5-omni-flash-realtime",
+            api_key_value="sk-qwen-local",
+        )
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(event_type: str, **data: Any) -> None:
+            events.append((event_type, data))
+
+        async def noop(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def execute_action(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+            return ActionResult(command=cmd, ok=True)
+
+        async def capture_fresh(_seq: int) -> ScreenFrame | None:
+            return None
+
+        bridge = RealtimeSessionBridge(
+            cfg_getter=lambda: cfg,
+            coord_space_getter=lambda: "norm1000",
+            max_steps_getter=lambda: 2,
+            latest_frame_getter=lambda: None,
+            fresh_frame_capturer=capture_fresh,
+            action_executor=execute_action,
+            event_emitter=emit,
+            label_setter=noop,
+            on_task_open=noop,
+            on_task_close=noop,
+            pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
+        )
+        try:
+            started = time.monotonic()
+            connected = await bridge.ensure_connected()
+            elapsed = time.monotonic() - started
+            assert connected is True
+            assert elapsed < 1.2  # error unblocks well before the 1.5s session.updated grace
+            await _wait_until(lambda: any(e[0] == "error" for e in events))
+            err_events = [e for e in events if e[0] == "error"]
+            assert err_events[0][1]["code"] == "realtime"
+            assert "input_image is not a valid session field" in err_events[0][1]["message"]
+            # Error must NOT trigger OpenAI input_image downgrade/resend for Qwen.
+            assert not any(m.get("type") == "conversation.item.create" for m in received)
+        finally:
+            await bridge.aclose()
+
+    async def run_all() -> None:
+        async with websockets.serve(handler, "127.0.0.1", port):
+            await scenario()
+
+    asyncio.run(run_all())

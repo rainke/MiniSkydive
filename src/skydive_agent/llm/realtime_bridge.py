@@ -1,9 +1,12 @@
-"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API & Google Gemini Live API.
+"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API, Qwen Omni Realtime & Google Gemini Live API.
 
 Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VLM engine
 (zero modification to `runtime.py`, `memory.py`, or `reflector.py`):
   - `openai_realtime`: OpenAI `/v1/realtime` WebSocket (`input_audio_buffer.append` 24kHz PCM16,
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
+  - `qwen_realtime`: Qwen-Omni-Realtime WebSocket (`session.update` with 16kHz `pcm` input,
+    `input_audio_buffer.append` 16kHz PCM16, `input_image_buffer.append` raw base64 JPEG,
+    text-only `conversation.item.create` turns and `response.create`)
   - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
     `clientContent` multi-step GUI continuation, `contextWindowCompression` + `sessionResumption` for 7x24 uptime)
   - Normalizes model coordinates on a `0..1000` grid (`X` horizontal, `Y` vertical) so server-side image
@@ -288,6 +291,9 @@ class RealtimeSessionBridge:
         self._last_video_sent_at: float = 0.0
         self._frame_dirty_for_openai: bool = True
         self._last_openai_frame_seq: int = -1
+        self._qwen_audio_sent: bool = False
+        self._qwen_pending_frame: ScreenFrame | None = None
+        self._last_qwen_image_sent_at: float = 0.0
 
         # Current turn / multi-step task tracking
         self._line_buf: str = ""
@@ -399,7 +405,7 @@ class RealtimeSessionBridge:
                 self._exec_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        if self.provider == "openai_realtime" and self._ws is not None:
+        if self.provider in ("openai_realtime", "qwen_realtime") and self._ws is not None:
             await self._ws_send({"type": "response.cancel"})
             await self._ws_send({"type": "input_audio_buffer.clear"})
         if self._active_turn_opened_task:
@@ -425,10 +431,26 @@ class RealtimeSessionBridge:
         elif self.provider == "openai_realtime":
             b64 = base64.b64encode(pcm24k).decode("ascii")
             await self._ws_send({"type": "input_audio_buffer.append", "audio": b64})
+        elif self.provider == "qwen_realtime":
+            # Qwen requires 16 kHz mono PCM16 input (bridge receives 24 kHz PCM).
+            pcm16k = self._pcm24_to_16k(pcm24k)
+            b64 = base64.b64encode(pcm16k).decode("ascii")
+            sent = await self._ws_send({"type": "input_audio_buffer.append", "audio": b64})
+            if sent:
+                first_audio = not self._qwen_audio_sent
+                self._qwen_audio_sent = True
+                if first_audio and self._qwen_pending_frame is not None:
+                    pending = self._qwen_pending_frame
+                    self._qwen_pending_frame = None
+                    await self._send_qwen_image(pending)
 
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         self._frame_dirty_for_openai = True
-        if self.active_provider() != "gemini_live":
+        provider = self.active_provider()
+        if provider == "qwen_realtime":
+            await self._push_qwen_frame(frame, change_ratio)
+            return
+        if provider != "gemini_live":
             return
         now = time.monotonic()
         # Stream changed screen frames into Gemini Live at ~1.25 FPS (or 3s heartbeat)
@@ -451,8 +473,48 @@ class RealtimeSessionBridge:
             }
         )
 
+    async def _push_qwen_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
+        # Qwen requires at least one `input_audio_buffer.append` before any image append;
+        # keep the latest frame pending and flush it once audio starts.
+        if not self._qwen_audio_sent:
+            self._qwen_pending_frame = frame
+            return
+        now = time.monotonic()
+        if change_ratio < 0.015 and (now - self._last_qwen_image_sent_at) < 3.0:
+            return
+        if (now - self._last_qwen_image_sent_at) < 0.9:
+            return
+        await self._send_qwen_image(frame)
+
+    async def _send_qwen_image(self, frame: ScreenFrame) -> None:
+        if not await self.ensure_connected() or not self._qwen_audio_sent:
+            return
+        from .qwen_realtime import encode_qwen_image_b64
+
+        b64 = encode_qwen_image_b64(frame.jpeg_bytes)
+        if not b64:
+            return
+        if await self._ws_send({"type": "input_image_buffer.append", "image": b64}):
+            self._last_qwen_image_sent_at = time.monotonic()
+
+    async def _send_qwen_text_turn(self, text: str) -> None:
+        # Qwen has no documented way to attach a screenshot to a text-only turn, so
+        # text-initiated tasks and multi-step continuations are text-only; live vision
+        # works in server-VAD voice turns where the image buffer commits with audio.
+        await self._ws_send(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
+        )
+        await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+
     async def _attach_openai_screen_item_if_needed(self, frame: ScreenFrame | None, *, force: bool = False) -> None:
-        if frame is None or not self._openai_supports_image:
+        if frame is None or not self._openai_supports_image or self.provider == "qwen_realtime":
             return
         if not force and not self._frame_dirty_for_openai and frame.seq == self._last_openai_frame_seq:
             return
@@ -501,6 +563,11 @@ class RealtimeSessionBridge:
         await self._set_label("Working", "Action")
 
         frame = self._get_latest_frame()
+        if self.provider == "qwen_realtime":
+            self._last_openai_goal = goal
+            await self._send_qwen_text_turn(f"User request: {goal}\nEmit executable action line(s) now.")
+            return True
+
         if self.provider == "openai_realtime":
             self._last_openai_goal = goal
             content_parts: list[dict[str, Any]] = []
@@ -627,6 +694,8 @@ class RealtimeSessionBridge:
                     }
                 )
                 await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+            elif self.provider == "qwen_realtime":
+                await self._send_qwen_text_turn(cont_prompt)
             elif self.provider == "gemini_live":
                 parts: list[dict[str, Any]] = []
                 if next_frame is not None:
@@ -688,6 +757,35 @@ class RealtimeSessionBridge:
                         )
                         self._ready.set()
                         await self._consume_openai_realtime(ws)
+                    elif provider == "qwen_realtime":
+                        self._ready.clear()
+                        self._qwen_audio_sent = False
+                        self._qwen_pending_frame = None
+                        self._last_qwen_image_sent_at = 0.0
+                        await self._ws_send(
+                            {
+                                "type": "session.update",
+                                "session": {
+                                    "modalities": ["text"],
+                                    "instructions": build_realtime_system_prompt(),
+                                    "temperature": 0.2,
+                                    "input_audio_format": "pcm",
+                                    "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
+                                    "turn_detection": {
+                                        "type": "server_vad",
+                                        "threshold": 0.55,
+                                        "prefix_padding_ms": 250,
+                                        "silence_duration_ms": 450,
+                                    },
+                                },
+                            }
+                        )
+                        grace_task = asyncio.create_task(self._mark_qwen_ready_after_grace(ws))
+                        try:
+                            await self._consume_openai_realtime(ws)
+                        finally:
+                            grace_task.cancel()
+                            await asyncio.gather(grace_task, return_exceptions=True)
                     else:
                         raw_model = sanitize_ascii_field(cfg.model) or "gemini-2.0-flash-live-001"
                         model_path = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
@@ -721,6 +819,12 @@ class RealtimeSessionBridge:
             finally:
                 self._ws = None
 
+    async def _mark_qwen_ready_after_grace(self, ws: Any, grace_s: float = 1.5) -> None:
+        await asyncio.sleep(grace_s)
+        if self._ws is ws and not self._ready.is_set():
+            print("[REALTIME:qwen_realtime] session.updated not received; proceeding after grace", flush=True)
+            self._ready.set()
+
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
             if isinstance(raw, bytes):
@@ -728,12 +832,23 @@ class RealtimeSessionBridge:
             ev = json.loads(raw)
             etype = str(ev.get("type") or "")
 
+            if etype == "session.created":
+                continue
+            if etype == "session.updated":
+                upd_err = ev.get("error")
+                if isinstance(upd_err, dict) and upd_err.get("message"):
+                    msg = str(upd_err["message"])
+                    print(f"[REALTIME:{self.provider}] session.update failed: {msg[:200]}", flush=True)
+                    await self._emit("error", code="realtime", message=msg[:200])
+                self._ready.set()
+                continue
             if etype == "input_audio_buffer.speech_started":
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
                 await self._emit("live.activity", who="user", active=True)
                 await self._set_label("Listening", None)
-                await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
+                if self.provider == "openai_realtime":
+                    await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
             elif etype == "input_audio_buffer.speech_stopped":
                 await self._emit("live.activity", who="user", active=False)
                 self._turn_t0 = time.perf_counter()
@@ -752,7 +867,11 @@ class RealtimeSessionBridge:
             elif etype == "error":
                 err_obj = ev.get("error") or {}
                 msg = str(err_obj.get("message") or ev.get("message") or "Realtime API error")
-                if "input_image" in msg and self._openai_supports_image:
+                if self.provider == "qwen_realtime" and not self._ready.is_set():
+                    # Handshake (`session.update` -> `error`) failure: log and unblock waiters cleanly.
+                    print(f"[REALTIME:qwen_realtime] session.update failed: {msg[:200]}", flush=True)
+                    self._ready.set()
+                if self.provider == "openai_realtime" and "input_image" in msg and self._openai_supports_image:
                     # Graceful downgrade for audio/text-only OpenAI Realtime deployments
                     self._openai_supports_image = False
                     if self._last_openai_goal:
