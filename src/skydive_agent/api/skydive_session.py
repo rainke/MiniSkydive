@@ -663,7 +663,7 @@ class SkydiveAppSession:
                     reason=reason,
                 )
 
-            self._realtime = RealtimeSessionBridge(
+            bridge_kwargs = dict(
                 cfg_getter=lambda: self.runtime.cfg.llm,
                 coord_space_getter=lambda: self.runtime.cfg.agent.coord_space,
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
@@ -676,6 +676,12 @@ class SkydiveAppSession:
                 on_task_close=_close_rt_task,
                 pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
             )
+            if resolve_realtime_provider(self.runtime.cfg.llm) == "moss_live":
+                from ..llm.moss_live import MossLiveBridge
+
+                self._realtime = MossLiveBridge(**bridge_kwargs)
+            else:
+                self._realtime = RealtimeSessionBridge(**bridge_kwargs)
         return self._realtime
 
     def _resolved_target(self) -> str:

@@ -28,18 +28,30 @@ from ..types import ActionCommand, ActionResult, ScreenFrame
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
-    """Return `'openai_realtime'`, `'gemini_live'`, or `None` (standard HTTP VLM mode)."""
+    """Return `'openai_realtime'`, `'gemini_live'`, `'qwen_realtime'`, `'moss_live'`, or `None` (HTTP VLM)."""
     dialect = (cfg.dialect or "").strip().lower()
     model = (cfg.model or "").strip().lower()
     url = (cfg.base_url or "").strip().lower()
 
     if dialect in ("gemini_live", "gemini-live"):
         return "gemini_live"
-    if dialect in ("openai_realtime", "openai-realtime", "realtime"):
-        return "openai_realtime"
+    if dialect in ("qwen_realtime", "qwen-realtime", "qwen_omni_realtime", "qwen-omni-realtime"):
+        return "qwen_realtime"
+    if dialect in ("moss_live", "moss-live"):
+        return "moss_live"
 
     if "bidigeneratecontent" in url or ("gemini" in model and ("-live" in model or "_live" in model or model.endswith("live"))):
         return "gemini_live"
+    if "moss-vl" not in model and (
+        model.startswith("moss-live") or "api.mosi.cn" in url or "platform.moss.cn" in url
+    ):
+        return "moss_live"
+    if ("qwen" in model and "realtime" in model and "asr" not in model) or (
+        "dashscope" in url and "/realtime" in url
+    ):
+        return "qwen_realtime"
+    if dialect in ("openai_realtime", "openai-realtime", "realtime"):
+        return "openai_realtime"
     if (url.startswith(("ws://", "wss://")) and "/realtime" in url) or ("realtime" in model and "gemini" not in model):
         return "openai_realtime"
     return None
@@ -91,7 +103,16 @@ _STALE_DEFAULT_URLS = {
 
 
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
-    """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
+    """Construct `(ws_url, headers)` for the active realtime provider."""
+    if provider == "qwen_realtime":
+        from .qwen_realtime import build_qwen_realtime_endpoint
+
+        return build_qwen_realtime_endpoint(cfg)
+    if provider == "moss_live":
+        from .moss_live import build_moss_realtime_endpoint
+
+        return build_moss_realtime_endpoint(cfg)
+
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
