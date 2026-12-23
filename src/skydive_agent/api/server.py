@@ -166,7 +166,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        if hasattr(rt.asr, "prewarm"):
+        # Native realtime providers transcribe audio server-side; local ASR prewarm is unnecessary.
+        if resolve_realtime_provider(rt.cfg.llm) is None and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         try:
             yield

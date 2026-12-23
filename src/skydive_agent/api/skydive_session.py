@@ -1353,13 +1353,19 @@ class SkydiveAppSession:
             self.live_on = True
             self._watch_paused_by_escape = False
             self.runtime.vad.reset()
-            if hasattr(self.runtime.asr, "prewarm"):
-                asyncio.create_task(self._prewarm_asr())
-            asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
+            realtime_provider = resolve_realtime_provider(self.runtime.cfg.llm)
+            if realtime_provider is not None:
+                # Realtime models handle VAD + ASR server-side; do not load local ASR weights.
+                provider_label = f"realtime:{realtime_provider}"
+            else:
+                if hasattr(self.runtime.asr, "prewarm"):
+                    asyncio.create_task(self._prewarm_asr())
+                asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
+                provider_label = f"skydive:{self.runtime.vad.backend_name}+{asr_label}"
             await self.emit(
                 "live.state",
                 on=True,
-                provider=f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
+                provider=provider_label,
                 fps=1.0,
             )
             await self.set_label("Listening")
