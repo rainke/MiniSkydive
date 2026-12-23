@@ -63,29 +63,47 @@ ensure_remote_tunnel() {
 
 check_services() {
   local llm_root="${LLM_URL%/v1}"
-  if curl -sS --max-time 2 "${LLM_URL}/models" >/dev/null 2>&1; then
-    echo "[OK] LLM endpoint reachable on ${LLM_URL}"
-  elif [[ "$LLM_URL" == "http://127.0.0.1:8002/v1" ]] && curl -sS --max-time 2 "http://127.0.0.1:8000/v1/models" >/dev/null 2>&1; then
-    export SKYDIVE_API_BASE_URL="http://127.0.0.1:8000/v1"
-    LLM_URL="${SKYDIVE_API_BASE_URL}"
-    llm_root="${LLM_URL%/v1}"
-    echo "[OK] Dedup proxy 8002 not listening; using H800 vLLM directly on ${LLM_URL}"
-  elif [ -n "${SKYDIVE_FALLBACK_API_BASE_URL:-}" ]; then
-    export SKYDIVE_API_BASE_URL="${SKYDIVE_FALLBACK_API_BASE_URL}"
-    if [ -n "${SKYDIVE_FALLBACK_MODEL:-}" ]; then
-      export SKYDIVE_MODEL="${SKYDIVE_FALLBACK_MODEL}"
-    fi
-    if [ -n "${SKYDIVE_FALLBACK_API_TOKEN:-}" ]; then
-      export SKYDIVE_API_TOKEN="${SKYDIVE_FALLBACK_API_TOKEN}"
-    fi
-    LLM_URL="${SKYDIVE_API_BASE_URL}"
-    llm_root="${LLM_URL%/v1}"
-    echo "[FALLBACK] Primary LLM unreachable -> using fallback API ${LLM_URL} (${SKYDIVE_MODEL:-default})"
+  local dialect="${SKYDIVE_DS_DIALECT:-${SKYDIVE_DIALECT:-}}"
+  local is_realtime=0
+  case "$LLM_URL" in
+    ws://*|wss://*) is_realtime=1 ;;
+  esac
+  case "$(printf '%s' "$dialect" | tr '[:upper:]' '[:lower:]')" in
+    openai_realtime|openai-realtime|qwen_realtime|qwen-realtime|qwen_omni_realtime|qwen-omni-realtime|moss_live|moss-live|gemini_live|gemini-live|realtime)
+      is_realtime=1 ;;
+  esac
+  if [ "$is_realtime" = "1" ]; then
+    # Realtime providers use a WebSocket endpoint; HTTP /models probes are not applicable.
+    echo "[OK] Realtime LLM endpoint configured: ${LLM_URL} (dialect: ${dialect:-auto})"
   else
-    echo "[WARN] LLM endpoint NOT reachable on ${LLM_URL} (configure SKYDIVE_DS_LLM_BASE_URL in .env.local or Settings)"
+    if curl -sS --max-time 2 "${LLM_URL}/models" >/dev/null 2>&1; then
+      echo "[OK] LLM endpoint reachable on ${LLM_URL}"
+    elif [[ "$LLM_URL" == "http://127.0.0.1:8002/v1" ]] && curl -sS --max-time 2 "http://127.0.0.1:8000/v1/models" >/dev/null 2>&1; then
+      export SKYDIVE_API_BASE_URL="http://127.0.0.1:8000/v1"
+      LLM_URL="${SKYDIVE_API_BASE_URL}"
+      llm_root="${LLM_URL%/v1}"
+      echo "[OK] Dedup proxy 8002 not listening; using H800 vLLM directly on ${LLM_URL}"
+    elif [ -n "${SKYDIVE_FALLBACK_API_BASE_URL:-}" ]; then
+      export SKYDIVE_API_BASE_URL="${SKYDIVE_FALLBACK_API_BASE_URL}"
+      if [ -n "${SKYDIVE_FALLBACK_MODEL:-}" ]; then
+        export SKYDIVE_MODEL="${SKYDIVE_FALLBACK_MODEL}"
+      fi
+      if [ -n "${SKYDIVE_FALLBACK_API_TOKEN:-}" ]; then
+        export SKYDIVE_API_TOKEN="${SKYDIVE_FALLBACK_API_TOKEN}"
+      fi
+      LLM_URL="${SKYDIVE_API_BASE_URL}"
+      llm_root="${LLM_URL%/v1}"
+      echo "[FALLBACK] Primary LLM unreachable -> using fallback API ${LLM_URL} (${SKYDIVE_MODEL:-default})"
+    else
+      echo "[WARN] LLM endpoint NOT reachable on ${LLM_URL} (configure SKYDIVE_DS_LLM_BASE_URL in .env.local or Settings)"
+    fi
+    if curl -sfS --max-time 2 "${llm_root}/_dedup_health" 2>/dev/null | grep -q '"image_dedup"'; then
+      echo "[OK] Session-isolated Image-Dedup Proxy active on ${llm_root}"
+    fi
   fi
-  if curl -sfS --max-time 2 "${llm_root}/_dedup_health" 2>/dev/null | grep -q '"image_dedup"'; then
-    echo "[OK] Session-isolated Image-Dedup Proxy active on ${llm_root}"
+  if [ "$is_realtime" = "1" ]; then
+    echo "[OK] Native realtime model handles VAD/ASR server-side (local ASR not needed)"
+    return 0
   fi
   local asr_mode="${SKYDIVE_ASR_MODE:-${SKYDIVE_DS_ASR_MODE:-local}}"
   if [ "$asr_mode" = "local" ]; then
