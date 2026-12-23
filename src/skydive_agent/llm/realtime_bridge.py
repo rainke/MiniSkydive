@@ -6,7 +6,9 @@ Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VL
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
   - `qwen_realtime`: Qwen-Omni-Realtime WebSocket (`session.update` with 16kHz `pcm` input,
     `input_audio_buffer.append` 16kHz PCM16, `input_image_buffer.append` raw base64 JPEG,
-    text-only `conversation.item.create` turns and `response.create`). WebSocket traffic is
+    text-only `conversation.item.create` turns and `response.create`). Text-only turns also
+    attach the current screenshot by appending a short silent PCM frame + image and committing
+    the buffer before `response.create`. WebSocket traffic is
     traced under `runs/<session>/`: `qwen_ws.jsonl` records every JSON event in both directions
     (plus binary frame metadata), and raw binary frames are appended to `qwen_ws_uplink.pcm` /
     `qwen_ws_downlink.pcm`.
@@ -30,7 +32,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ..actions.parser import match_instant_clear, parse_action_line
-from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from ..config import LLMConfig, VADConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .ws_trace import WsTraceLogger
 
@@ -250,6 +252,9 @@ def _convert_norm1000_cmd_to_session_space(
 
 
 _NON_GUI_VERBS = {"say", "done", "noop", "clear", "pen", "marker", "label", "caption"}
+# 100 ms of silence at 16 kHz mono PCM16; satisfies Qwen's "audio before image" ordering
+# requirement so text-only turns can attach the latest screenshot via `input_image_buffer`.
+_QWEN_TEXT_TURN_SILENCE_PCM16 = b"\x00\x00" * 1600
 
 
 class RealtimeSessionBridge:
@@ -302,6 +307,15 @@ class RealtimeSessionBridge:
         self._qwen_audio_sent: bool = False
         self._qwen_pending_frame: ScreenFrame | None = None
         self._last_qwen_image_sent_at: float = 0.0
+        self._qwen_commit_event = asyncio.Event()
+        self._qwen_commit_error: str | None = None
+        self._qwen_vad: Any = None
+        self._qwen_voice_active: bool = False
+        self._qwen_voice_commit_event = asyncio.Event()
+        self._qwen_voice_commit_error: str | None = None
+        self._qwen_voice_commit_task: asyncio.Task[Any] | None = None
+        self._qwen_response_pending: bool = False
+        self._qwen_audio_preroll = bytearray()
 
         # Current turn / multi-step task tracking
         self._line_buf: str = ""
@@ -377,6 +391,19 @@ class RealtimeSessionBridge:
             self._exec_worker_task.cancel()
             await asyncio.gather(self._exec_worker_task, return_exceptions=True)
         self._exec_worker_task = None
+        await self._reset_qwen_voice()
+
+    async def _reset_qwen_voice(self, *, reset_vad: bool = True) -> None:
+        self._qwen_voice_active = False
+        self._qwen_response_pending = False
+        task = self._qwen_voice_commit_task
+        self._qwen_voice_commit_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if reset_vad and self._qwen_vad is not None:
+            self._qwen_vad.reset()
+        self._qwen_audio_preroll.clear()
 
     async def aclose(self) -> None:
         self._closed = True
@@ -429,7 +456,7 @@ class RealtimeSessionBridge:
         if reset_steps:
             self._step_count = 0
 
-    async def cancel_current(self, reason: str = "user_stop") -> None:
+    async def cancel_current(self, reason: str = "user_stop", *, reset_vad: bool = True) -> None:
         self._turn_cancelled = True
         self._line_buf = ""
         while not self._exec_queue.empty():
@@ -437,6 +464,8 @@ class RealtimeSessionBridge:
                 self._exec_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+        if self.provider == "qwen_realtime":
+            await self._reset_qwen_voice(reset_vad=reset_vad)
         if self.provider in ("openai_realtime", "qwen_realtime") and self._ws is not None:
             await self._ws_send({"type": "response.cancel"})
             await self._ws_send({"type": "input_audio_buffer.clear"})
@@ -464,17 +493,121 @@ class RealtimeSessionBridge:
             b64 = base64.b64encode(pcm24k).decode("ascii")
             await self._ws_send({"type": "input_audio_buffer.append", "audio": b64})
         elif self.provider == "qwen_realtime":
-            # Qwen requires 16 kHz mono PCM16 input (bridge receives 24 kHz PCM).
-            pcm16k = self._pcm24_to_16k(pcm24k)
-            b64 = base64.b64encode(pcm16k).decode("ascii")
+            await self._push_qwen_audio(pcm24k)
+
+    async def _push_qwen_audio(self, pcm24k: bytes) -> None:
+        # Qwen runs in Manual mode: stream only locally-detected speech and commit at speech end.
+        if not await self.ensure_connected():
+            return
+        pcm16k = self._pcm24_to_16k(pcm24k)
+        if len(pcm16k) % 2:
+            pcm16k = pcm16k[: len(pcm16k) - 1]
+        if not pcm16k:
+            return
+        vad = self._ensure_qwen_vad()
+        if vad is None:
+            return
+        events = vad.feed(pcm16k)
+        if not events:
+            if not self._qwen_voice_active:
+                self._append_qwen_preroll(pcm16k)
+            return
+        to_send = bytearray()
+        started = False
+        ended = False
+        end_duration_ms = 0.0
+        for ev in events:
+            if ev.kind == "speech_start":
+                started = True
+                to_send.extend(ev.pcm)
+            elif ev.kind == "speech_chunk":
+                to_send.extend(ev.pcm)
+            elif ev.kind == "speech_end":
+                ended = True
+                end_duration_ms = float(getattr(ev, "duration_ms", 0.0) or 0.0)
+        if started:
+            if self._qwen_audio_preroll:
+                to_send = bytearray(self._qwen_audio_preroll) + to_send
+            self._qwen_audio_preroll.clear()
+        elif not self._qwen_voice_active and not ended:
+            self._append_qwen_preroll(pcm16k)
+        if ended:
+            self._qwen_audio_preroll.clear()
+        if started:
+            print("[REALTIME:qwen_realtime] local VAD speech_start", flush=True)
+            await self.cancel_current(reason="barge_in", reset_vad=False)
+            self._reset_turn_state(reset_steps=True)
+            await self._emit("live.activity", who="user", active=True)
+            await self._set_label("Listening", None)
+            self._qwen_voice_active = True
+            self._qwen_audio_sent = True
+        if to_send:
+            b64 = base64.b64encode(bytes(to_send)).decode("ascii")
             sent = await self._ws_send({"type": "input_audio_buffer.append", "audio": b64})
-            if sent:
-                first_audio = not self._qwen_audio_sent
-                self._qwen_audio_sent = True
-                if first_audio and self._qwen_pending_frame is not None:
-                    pending = self._qwen_pending_frame
-                    self._qwen_pending_frame = None
-                    await self._send_qwen_image(pending)
+            if sent and started and self._qwen_pending_frame is not None:
+                pending = self._qwen_pending_frame
+                self._qwen_pending_frame = None
+                await self._send_qwen_image(pending)
+        if ended:
+            print(f"[REALTIME:qwen_realtime] local VAD speech_end ({end_duration_ms:.0f}ms) -> commit", flush=True)
+            self._qwen_voice_active = False
+            await self._emit("live.activity", who="user", active=False)
+            self._turn_t0 = time.perf_counter()
+            self._qwen_voice_commit_error = None
+            self._qwen_voice_commit_event.clear()
+            await self._ws_send({"type": "input_audio_buffer.commit"})
+            self._qwen_voice_commit_task = asyncio.create_task(self._finish_qwen_voice_turn())
+
+    def _append_qwen_preroll(self, pcm16: bytes) -> None:
+        self._qwen_audio_preroll.extend(pcm16)
+        max_preroll = 6400  # 200 ms of 16 kHz mono PCM16
+        if len(self._qwen_audio_preroll) > max_preroll:
+            del self._qwen_audio_preroll[: len(self._qwen_audio_preroll) - max_preroll]
+
+    def _ensure_qwen_vad(self) -> Any:
+        if self._qwen_vad is not None:
+            return self._qwen_vad
+        try:
+            from ..audio.vad import EnergyVAD, make_vad
+
+            cfg = VADConfig(
+                silero_threshold=0.35,
+                speech_dbfs=-45.0,
+                start_ms=64,
+                hangover_ms=450,
+                streaming_partial=False,
+            )
+            try:
+                self._qwen_vad = make_vad(cfg)
+            except Exception:
+                self._qwen_vad = EnergyVAD()
+        except Exception as exc:
+            print(f"[REALTIME:qwen_realtime] local VAD unavailable: {exc}", flush=True)
+            self._qwen_vad = None
+        return self._qwen_vad
+
+    async def _finish_qwen_voice_turn(self) -> None:
+        try:
+            try:
+                await asyncio.wait_for(self._qwen_voice_commit_event.wait(), timeout=3.0)
+            except TimeoutError:
+                print("[REALTIME:qwen_realtime] voice commit ack timeout; skipping response", flush=True)
+                return
+            if self._qwen_voice_commit_error:
+                print(
+                    f"[REALTIME:qwen_realtime] voice commit failed: {self._qwen_voice_commit_error[:200]}",
+                    flush=True,
+                )
+                return
+            self._qwen_response_pending = True
+            await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[REALTIME:qwen_realtime] voice turn finish error: {exc}", flush=True)
+        finally:
+            if self._qwen_voice_commit_task is asyncio.current_task():
+                self._qwen_voice_commit_task = None
 
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         self._frame_dirty_for_openai = True
@@ -508,6 +641,8 @@ class RealtimeSessionBridge:
     async def _push_qwen_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         # Qwen requires at least one `input_audio_buffer.append` before any image append;
         # keep the latest frame pending and flush it once audio starts.
+        if self._qwen_response_pending:
+            return
         if not self._qwen_audio_sent:
             self._qwen_pending_frame = frame
             return
@@ -529,10 +664,34 @@ class RealtimeSessionBridge:
         if await self._ws_send({"type": "input_image_buffer.append", "image": b64}):
             self._last_qwen_image_sent_at = time.monotonic()
 
-    async def _send_qwen_text_turn(self, text: str) -> None:
-        # Qwen has no documented way to attach a screenshot to a text-only turn, so
-        # text-initiated tasks and multi-step continuations are text-only; live vision
-        # works in server-VAD voice turns where the image buffer commits with audio.
+    async def _send_qwen_text_turn(self, text: str, frame: ScreenFrame | None = None) -> None:
+        # Qwen runs in Manual mode. Text-only turns can still carry the latest screenshot: append
+        # a short silent PCM frame (satisfies Qwen's audio-before-image ordering), append the image,
+        # commit the buffer, then create the input_text item and request a text response.
+        if frame is not None:
+            from .qwen_realtime import encode_qwen_image_b64
+
+            b64 = encode_qwen_image_b64(frame.jpeg_bytes)
+            if b64:
+                silence_b64 = base64.b64encode(_QWEN_TEXT_TURN_SILENCE_PCM16).decode("ascii")
+                await self._ws_send({"type": "input_audio_buffer.append", "audio": silence_b64})
+                await self._ws_send({"type": "input_image_buffer.append", "image": b64})
+                self._qwen_commit_error = None
+                self._qwen_commit_event.clear()
+                await self._ws_send({"type": "input_audio_buffer.commit"})
+                try:
+                    await asyncio.wait_for(self._qwen_commit_event.wait(), timeout=3.0)
+                except TimeoutError:
+                    print(
+                        "[REALTIME:qwen_realtime] input_audio_buffer.commit ack timeout; continuing text turn",
+                        flush=True,
+                    )
+                if self._qwen_commit_error:
+                    print(
+                        f"[REALTIME:qwen_realtime] text-turn image commit failed: {self._qwen_commit_error[:200]}",
+                        flush=True,
+                    )
+                self._last_qwen_image_sent_at = time.monotonic()
         await self._ws_send(
             {
                 "type": "conversation.item.create",
@@ -543,6 +702,7 @@ class RealtimeSessionBridge:
                 },
             }
         )
+        self._qwen_response_pending = True
         await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
 
     async def _attach_openai_screen_item_if_needed(self, frame: ScreenFrame | None, *, force: bool = False) -> None:
@@ -597,7 +757,10 @@ class RealtimeSessionBridge:
         frame = self._get_latest_frame()
         if self.provider == "qwen_realtime":
             self._last_openai_goal = goal
-            await self._send_qwen_text_turn(f"User request: {goal}\nEmit executable action line(s) now.")
+            await self._send_qwen_text_turn(
+                f"User request: {goal}\nEmit executable action line(s) now.",
+                frame=frame,
+            )
             return True
 
         if self.provider == "openai_realtime":
@@ -727,7 +890,7 @@ class RealtimeSessionBridge:
                 )
                 await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
             elif self.provider == "qwen_realtime":
-                await self._send_qwen_text_turn(cont_prompt)
+                await self._send_qwen_text_turn(cont_prompt, frame=next_frame)
             elif self.provider == "gemini_live":
                 parts: list[dict[str, Any]] = []
                 if next_frame is not None:
@@ -798,6 +961,11 @@ class RealtimeSessionBridge:
                         self._qwen_audio_sent = False
                         self._qwen_pending_frame = None
                         self._last_qwen_image_sent_at = 0.0
+                        self._qwen_commit_event.clear()
+                        self._qwen_commit_error = None
+                        self._qwen_voice_commit_event.clear()
+                        self._qwen_voice_commit_error = None
+                        await self._reset_qwen_voice()
                         await self._ws_send(
                             {
                                 "type": "session.update",
@@ -807,12 +975,7 @@ class RealtimeSessionBridge:
                                     "temperature": 0.2,
                                     "input_audio_format": "pcm",
                                     "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
-                                    "turn_detection": {
-                                        "type": "server_vad",
-                                        "threshold": 0.55,
-                                        "prefix_padding_ms": 250,
-                                        "silence_duration_ms": 450,
-                                    },
+                                    "turn_detection": None,
                                 },
                             }
                         )
@@ -895,6 +1058,9 @@ class RealtimeSessionBridge:
             elif etype == "input_audio_buffer.speech_stopped":
                 await self._emit("live.activity", who="user", active=False)
                 self._turn_t0 = time.perf_counter()
+            elif etype == "input_audio_buffer.committed":
+                self._qwen_commit_event.set()
+                self._qwen_voice_commit_event.set()
             elif etype == "conversation.item.input_audio_transcription.completed":
                 tr = str(ev.get("transcript") or "").strip()
                 if tr:
@@ -906,10 +1072,19 @@ class RealtimeSessionBridge:
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
+                if self.provider == "qwen_realtime":
+                    self._qwen_response_pending = False
                 self._enqueue_turn_complete()
             elif etype == "error":
                 err_obj = ev.get("error") or {}
                 msg = str(err_obj.get("message") or ev.get("message") or "Realtime API error")
+                if self.provider == "qwen_realtime":
+                    if not self._qwen_commit_event.is_set():
+                        self._qwen_commit_error = msg
+                        self._qwen_commit_event.set()
+                    if not self._qwen_voice_commit_event.is_set():
+                        self._qwen_voice_commit_error = msg
+                        self._qwen_voice_commit_event.set()
                 if self.provider == "qwen_realtime" and not self._ready.is_set():
                     # Handshake (`session.update` -> `error`) failure: log and unblock waiters cleanly.
                     print(f"[REALTIME:qwen_realtime] session.update failed: {msg[:200]}", flush=True)

@@ -29,7 +29,10 @@ _QWEN_STALE_DEFAULT_URLS = {
 }
 
 _QWEN_IMAGE_MAX_B64_BYTES = 262144
-_QWEN_IMAGE_PREFERRED_LONG_SIDE = 960
+# Keep the full 1280x720 (720p) screen capture: Qwen's button-level grounding degrades
+# noticeably when the screenshot is downscaled further to 960px.
+_QWEN_IMAGE_PREFERRED_LONG_SIDE = 1280
+_QWEN_IMAGE_FALLBACK_LONG_SIDES = (960, 720, 480, 320)
 
 
 def build_qwen_realtime_endpoint(cfg: LLMConfig) -> tuple[str, dict[str, str]]:
@@ -84,8 +87,9 @@ def build_qwen_realtime_endpoint(cfg: LLMConfig) -> tuple[str, dict[str, str]]:
 def encode_qwen_image_b64(jpeg_bytes: bytes) -> str | None:
     """Encode a screen JPEG as raw base64 compliant with Qwen `input_image_buffer.append`.
 
-    Qwen rejects data URLs and caps the base64 payload at 256 KB; downscale toward
-    960px long side (max 1080) and step JPEG quality down until it fits.
+    Qwen rejects data URLs and caps the base64 payload at 256 KB; keep up to a 1280px
+    long side (720p) for coordinate accuracy, then step JPEG quality and size down until
+    it fits. Larger screenshots are downscaled before compression.
     """
     if not jpeg_bytes:
         return None
@@ -100,7 +104,7 @@ def encode_qwen_image_b64(jpeg_bytes: bytes) -> str | None:
     w, h = img.size
     source_long = max(w, h)
     sizes: list[int] = []
-    for max_long in (_QWEN_IMAGE_PREFERRED_LONG_SIDE, 720, 480, 320):
+    for max_long in (_QWEN_IMAGE_PREFERRED_LONG_SIDE, *_QWEN_IMAGE_FALLBACK_LONG_SIDES):
         target = min(source_long, max_long)
         if target > 0 and target not in sizes:
             sizes.append(target)
