@@ -257,6 +257,13 @@ public final class MicCaptureEngine {
             ) { [weak self] _ in
                 self?.handleAudioRouteChange()
             }
+            // VoiceProcessingIO / Bluetooth routes can stop the engine right after start
+            // and post an immediate configuration-change notification. Verify the engine is
+            // still actually running so microphone capture never silently dies.
+            let gen = restartGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.verifyEngineHealthy(gen: gen)
+            }
             return true
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -268,26 +275,26 @@ public final class MicCaptureEngine {
 
     private func handleAudioRouteChange() {
         lock.lock()
-        guard isRunning else {
+        guard isRunning, !isRestartScheduled else {
             lock.unlock()
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        // Ignore immediate self-triggered configuration-change notifications fired right as the engine starts
-        if (now - lastEngineStartAt) < 0.75 {
-            lock.unlock()
-            return
-        }
+        let sinceStart = now - lastEngineStartAt
         recentRouteChangeTimestamps = recentRouteChangeTimestamps.filter { (now - $0) <= 8.0 }
         recentRouteChangeTimestamps.append(now)
 
-        if voiceProcessingActive && !aecDisabledByFallback && recentRouteChangeTimestamps.count >= 2 {
-            NSLog("MiniSkydive: Repeated audio configuration changes with VoiceProcessingIO; falling back to raw microphone")
+        // A route/aggregate-device change immediately after start under VoiceProcessingIO
+        // (common with Bluetooth headsets) leaves AVAudioEngine stopped. Fall back to the raw
+        // microphone instead of ignoring the notification and producing no audio frames.
+        if voiceProcessingActive && !aecDisabledByFallback &&
+            (sinceStart < 1.5 || recentRouteChangeTimestamps.count >= 2) {
+            NSLog("MiniSkydive: Audio engine stopped right after start with VoiceProcessingIO; falling back to raw microphone")
             aecDisabledByFallback = true
             recentRouteChangeTimestamps.removeAll()
         }
 
-        let delay: TimeInterval = recentRouteChangeTimestamps.count >= 4 ? 2.0 : 0.40
+        let delay: TimeInterval = recentRouteChangeTimestamps.count >= 4 ? 2.0 : 0.35
         restartGeneration &+= 1
         let gen = restartGeneration
         isRestartScheduled = true
@@ -313,6 +320,16 @@ public final class MicCaptureEngine {
                 self.start()
             }
         }
+    }
+
+    private func verifyEngineHealthy(gen: UInt64) {
+        lock.lock()
+        let stillCurrent = isRunning && !isRestartScheduled && restartGeneration == gen
+        let engineAlive = engine.isRunning
+        lock.unlock()
+        guard stillCurrent, !engineAlive else { return }
+        NSLog("MiniSkydive: microphone engine stopped unexpectedly after start; restarting capture")
+        handleAudioRouteChange()
     }
 
     private func fallbackToRawMic() {
