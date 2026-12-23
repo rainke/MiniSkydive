@@ -157,11 +157,33 @@ curl -X POST http://127.0.0.1:8790/v1/config \
     "token": "sk-your-openai-api-key",
     "virtual_cursor": true
   }'
+
+# Example 3: Qwen-Omni-Realtime (DashScope; 16 kHz PCM + input_image_buffer frames)
+curl -X POST http://127.0.0.1:8790/v1/config \
+  -H "Content-Type: application/json" \
+  -d '{
+    "dialect": "qwen_realtime",
+    "url": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+    "model": "qwen3.5-omni-flash-realtime",
+    "token": "sk-your-dashscope-api-key",
+    "virtual_cursor": true
+  }'
+
+# Example 4: MOSS Live 1.1 (`action` protocol + binary PCM + screenshot items)
+curl -X POST http://127.0.0.1:8790/v1/config \
+  -H "Content-Type: application/json" \
+  -d '{
+    "dialect": "moss_live",
+    "url": "wss://api.mosi.cn/v1/realtime",
+    "model": "moss-live-1.1",
+    "token": "your-moss-api-key",
+    "virtual_cursor": true
+  }'
 ```
 
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
-> - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
+> - **Realtime Full-Duplex Streaming (`openai_realtime` / `qwen_realtime` / `moss_live` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`), **Qwen-Omni-Realtime** (DashScope `/api-ws/v1/realtime`, 16 kHz audio + `input_image_buffer.append` frames; text-only turns cannot attach screenshots), **MOSS Live 1.1** (`wss://api.mosi.cn/v1/realtime`, `action` events, binary 16 kHz PCM uplink, screenshots sent as `conversation.item.create` image items — no continuous VP8/VP9 video track), and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
 
 <br />

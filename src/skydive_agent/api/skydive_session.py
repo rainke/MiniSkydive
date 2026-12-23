@@ -599,7 +599,7 @@ class SkydiveAppSession:
         self._has_emitted_ink: bool = False
         self._utterance_emitted_ink: bool = False
         self._esc_monitor: GlobalEscMonitor | None = None
-        self._realtime: RealtimeSessionBridge | None = None
+        self._realtime: Any = None  # RealtimeSessionBridge or MossLiveBridge
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
         # and per-session LLM headers/image-dedup tracking (reusing the HTTP pool + ASR client).
